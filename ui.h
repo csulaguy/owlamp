@@ -33,14 +33,14 @@ struct font { int h; unsigned char w[256]; unsigned short rows[256][24]; };
 extern struct font uifont;
 
 enum { M_DOWN, M_UP, M_MOVE, M_DBL, M_RDOWN };
-enum { MOD_SHIFT = 1, MOD_CTRL = 2 };
-enum { KEY_UP = 1000, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_PGUP, KEY_PGDN, KEY_HOME, KEY_END, KEY_DEL, KEY_ENTER };
+enum { MOD_SHIFT = 1, MOD_CTRL = 2, MOD_ALT = 4 };
+enum { KEY_UP = 1000, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_PGUP, KEY_PGDN, KEY_HOME, KEY_END, KEY_DEL, KEY_ENTER, KEY_F1, KEY_PAD0 /* .. KEY_PAD0 + 9 */ };
 
 void ui_init(void);
 void ui_skin(const char *path);			/* load, then redraw everything */
 void ui_redraw(void);
 void ui_mouse(int w, int what, int x, int y, int sx, int sy, int mods);	/* x,y in the window, sx,sy on the screen */
-void ui_key(int k, int mods);
+int  ui_key(int k, int mods);			/* 0 = not one of ours */
 void ui_active(int w, int on);
 void ui_tick(void);				/* about 20 times a second */
 void ui_open(int w, int open);
@@ -66,7 +66,7 @@ void play_format(int *kbps, int *khz, int *ch);
 int  play_wave(short *mono, int n);		/* the last n samples heard; 0 = nothing playing */
 
 /* the system */
-enum { ASK_FILES, ASK_DIR, ASK_URL, ASK_LOADLIST, ASK_SAVELIST, ASK_MENU, ASK_SKIN, ASK_INFO, ASK_PRESETS };
+enum { ASK_FILES, ASK_DIR, ASK_URL, ASK_LOADLIST, ASK_SAVELIST, ASK_MENU, ASK_SKIN, ASK_INFO, ASK_PRESETS, ASK_JUMP, ASK_JUMPTIME, ASK_ABOUT };
 void plat_ask(int what, int w, int x, int y);	/* a dialog or a menu at x,y in window w */
 void plat_layout(int w);			/* win[w]'s position, size or openness changed */
 void plat_paint(int w);				/* copy win[w]'s changed part to the screen */

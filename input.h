@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Paul Khoury */
-/* input.h - decoders: MP3/MP2 (libmad) and PCM WAV, always giving 16-bit stereo */
+/* input.h - decoders: MP3/MP2 (minimp3) and PCM WAV, always giving 16-bit stereo */
 #ifndef INPUT_H
 #define INPUT_H
 struct ininfo { long rate; int ch, kbps; long ms; int vbr; };	/* ms: length, -1 unknown */

@@ -14,6 +14,8 @@ struct track *pl;
 int pl_n, pl_cur = -1;
 struct font uifont;
 
+static int stopafter;		/* Ctrl+V */
+static unsigned long fadet;	/* Shift+V: when the fade began, 0 = none */
 static int plcap, pl_top, pl_anchor;	/* first row shown; where a shift-click range starts */
 static int press_ = 0, press_w, inside;	/* the button held down, and whether the pointer is still on it */
 static int dragoff, seeking = -1;	/* seeking: posbar thumb while dragged */
@@ -639,10 +641,13 @@ static void pl_show(int i)
 	if (pl_top < 0) pl_top = 0;
 }
 
+static void fade_end(void) { if (fadet) { fadet = 0; play_volume(set.vol, set.bal); } }
+
 void pl_play(int i)
 {
 	if (i < 0 || i >= pl_n) return;
 	pl_cur = i;
+	stopafter = 0; fade_end();
 	if (!pl[i].probed) probe(i);
 	if (play_open(pl[i].path)) { play_stop(); ui_message("Can't play this file"); }
 	pl_show(i);
@@ -662,7 +667,8 @@ static int step(int dir)	/* the song after (or before) this one; -1 at the end *
 }
 void ui_track_ended(void)
 {
-	int n = step(1);
+	int n = stopafter ? -1 : step(1);
+	stopafter = 0; fade_end();
 	if (n >= 0) pl_play(n);
 	else { play_stop(); draw_status(0); draw_time(1); draw_pos(); draw_vis(); flush(); }
 }
@@ -711,7 +717,7 @@ static void act(int p, int w)
 		pl_play(pl_cur < 0 ? 0 : pl_cur);
 		break;
 	case P_PAUSE: if (play_state() != ST_STOP) play_pause(play_state() == ST_PLAY); break;
-	case P_STOP: play_stop(); break;
+	case P_STOP: play_stop(); stopafter = 0; fade_end(); break;
 	case P_EJECT: ask(ASK_FILES, W_MAIN, 136, 89); break;
 	case P_SHUF: set.shuffle = !set.shuffle; break;
 	case P_REP: set.repeat = !set.repeat; break;
@@ -987,34 +993,123 @@ static void sel_move(int d)
 	draw(W_PL);
 }
 
-void ui_key(int k, int mods)
+/* move the selected songs one row up or down */
+static void sel_shift(int d)
 {
-	int inpl = win[W_PL].open && win[W_PL].active, i;
-	if (popup >= 0) { popup = -1; draw(W_PL); flush(); if (k == 27) return; }
-	if (k < 256) k = tolower(k);
-	if (mods & MOD_CTRL) {
-		if (k == 'd') {
-			set.dbl = !set.dbl;
-			for (i = 0; i < W_COUNT; i++) {	/* the others keep their place beside the main window */
-				int dx = win[i].x - win[W_MAIN].x, dy = win[i].y - win[W_MAIN].y;
-				win[i].x = win[W_MAIN].x + (set.dbl ? dx * 2 : dx / 2); win[i].y = win[W_MAIN].y + (set.dbl ? dy * 2 : dy / 2);
-				plat_layout(i);
-			}
-			ui_redraw();
-		}
-		else if (k == 'a') pl_act(112);
-		else if (k == 'w') shade(inpl ? W_PL : W_MAIN);
-		else if (k == 't') { set.remain = !set.remain; draw_time(1); draw_plstatus(); }
-		flush();
-		return;
+	int i, n = 0;
+	struct track t;
+	if (!pl_n || pl[d < 0 ? 0 : pl_n - 1].sel) return;
+	for (i = d < 0 ? 1 : pl_n - 2; i >= 0 && i < pl_n; i -= d) if (pl[i].sel) {
+		t = pl[i]; pl[i] = pl[i + d]; pl[i + d] = t; n = i + d;
+		if (pl_cur == i) pl_cur = i + d; else if (pl_cur == i + d) pl_cur = i;
 	}
+	pl_show(n); draw(W_PL);
+}
+
+static void skip_time(long d)
+{
+	long t;
+	if (play_state() == ST_STOP) return;
+	t = play_pos() + d;
+	if (t < play_len()) { play_seek(t < 0 ? 0 : t); draw_time(0); draw_pos(); }
+}
+
+static void jump_by(int d)
+{
+	int i = pl_cur + d;
+	if (pl_n) pl_play(i < 0 ? 0 : i >= pl_n ? pl_n - 1 : i);
+}
+
+static int key_ctrl(int k, int shift, int inpl)
+{
+	int i;
 	switch (k) {
-	case 'z': act(P_PREV, W_MAIN); break;
-	case 'x': act(P_PLAY, W_MAIN); break;
+	case 'd':
+		set.dbl = !set.dbl;
+		for (i = 0; i < W_COUNT; i++) {	/* the others keep their place beside the main window */
+			int dx = win[i].x - win[W_MAIN].x, dy = win[i].y - win[W_MAIN].y;
+			win[i].x = win[W_MAIN].x + (set.dbl ? dx * 2 : dx / 2); win[i].y = win[W_MAIN].y + (set.dbl ? dy * 2 : dy / 2);
+			plat_layout(i);
+		}
+		ui_redraw();
+		break;
+	case 'w': shade(inpl ? W_PL : W_MAIN); break;
+	case 't': set.remain = !set.remain; draw_time(1); draw_plstatus(); break;
+	case 'z': pl_play(0); break;
+	case 'b': pl_play(pl_n - 1); break;
+	case 'v': if (play_state() != ST_STOP) { stopafter = !stopafter; ui_message(stopafter ? "Stop after this song" : "Play on after this song"); } break;
+	case 'l': ask(ASK_URL, W_MAIN, 136, 89); break;
+	case 'j': if (play_state() != ST_STOP) ask(ASK_JUMPTIME, W_MAIN, 0, 0); break;
+	case 'a': if (inpl) pl_act(112); break;
+	case 'i': if (inpl) pl_act(110); break;
+	case 'n': if (inpl) pl_act(130); break;
+	case 'o': if (inpl) pl_act(ASK_LOADLIST); break;
+	case 's': if (inpl) pl_act(ASK_SAVELIST); break;
+	case KEY_DEL: if (inpl) pl_act(shift ? 100 : 101); break;
+	default: return 0;
+	}
+	return 1;
+}
+
+static int key_alt(int k, int inpl)
+{
+	switch (k) {
+	case 'g': act(P_EQ, W_MAIN); break;
+	case 'e': act(P_PLB, W_MAIN); break;
+	case 'f': ask(ASK_MENU, W_MAIN, 6, 12); break;
+	case 's': ask(ASK_SKIN, W_MAIN, 6, 12); break;
+	case '3': ask(ASK_INFO, inpl ? W_PL : W_MAIN, 0, 0); break;
+	case KEY_UP: if (inpl) sel_shift(-1); break;
+	case KEY_DOWN: if (inpl) sel_shift(1); break;
+	default: return 0;
+	}
+	return 1;
+}
+
+/* the equalizer's own keys: the row 1..0 raises the bands, Q..P lowers them, ` and Tab the preamp */
+static int key_eq(int k)
+{
+	static const char up[] = "`1234567890", down[] = "\tqwertyuiop";
+	const char *p;
+	if (k <= 0 || k > 255) return 0;
+	if ((p = strchr(up, k)) != 0) set_eq((int)(p - up), set.eq[p - up] + 10);
+	else if ((p = strchr(down, k)) != 0) set_eq((int)(p - down), set.eq[p - down] - 10);
+	else if (k == 'n') act(P_EQON, W_EQ);
+	else if (k == 'a') act(P_EQAUTO, W_EQ);
+	else if (k == 's') act(P_EQPRE, W_EQ);
+	else return 0;
+	return 1;
+}
+
+int ui_key(int k, int mods)
+{
+	int inpl = win[W_PL].open && win[W_PL].active, i, done = 1;
+	if (popup >= 0) { popup = -1; draw(W_PL); flush(); if (k == 27) return 1; }
+	if (k < 256) k = tolower(k);
+	if (mods & (MOD_ALT | MOD_CTRL)) {
+		done = mods & MOD_ALT ? key_alt(k, inpl) : key_ctrl(k, mods & MOD_SHIFT, inpl);
+		flush();
+		return done;
+	}
+	if (win[W_EQ].open && win[W_EQ].active && key_eq(k)) { flush(); return 1; }
+	switch (k) {
+	case 'z': case KEY_PAD0 + 4: act(P_PREV, W_MAIN); break;
+	case 'x': case KEY_PAD0 + 5: act(P_PLAY, W_MAIN); break;
 	case 'c': act(P_PAUSE, W_MAIN); break;
-	case 'v': act(P_STOP, W_MAIN); break;
-	case 'b': act(P_NEXT, W_MAIN); break;
-	case 'l': act(P_EJECT, W_MAIN); break;
+	case 'v':
+		if ((mods & MOD_SHIFT) && play_state() == ST_PLAY) { if (!fadet) { fadet = plat_ms(); if (!fadet) fadet = 1; } }
+		else act(P_STOP, W_MAIN);
+		break;
+	case 'b': case KEY_PAD0 + 6: act(P_NEXT, W_MAIN); break;
+	case 'l': if (mods & MOD_SHIFT) ask(ASK_DIR, W_MAIN, 136, 89); else if (inpl) pl_act(ASK_FILES); else act(P_EJECT, W_MAIN); break;
+	case KEY_PAD0: act(P_EJECT, W_MAIN); break;
+	case KEY_PAD0 + 1: jump_by(-10); break;
+	case KEY_PAD0 + 3: jump_by(10); break;
+	case KEY_PAD0 + 7: skip_time(-5000); break;
+	case KEY_PAD0 + 9: skip_time(5000); break;
+	case KEY_PAD0 + 8: set_vol(set.vol + 2); break;
+	case KEY_PAD0 + 2: set_vol(set.vol - 2); break;
+	case 'j': if (pl_n) ask(ASK_JUMP, W_MAIN, 0, 0); break;
 	case 's': act(P_SHUF, W_MAIN); break;
 	case 'r': act(P_REP, W_MAIN); break;
 	case 'g': act(P_EQ, W_MAIN); break;
@@ -1025,13 +1120,15 @@ void ui_key(int k, int mods)
 	case KEY_PGDN: if (inpl) sel_move(pl_rows()); break;
 	case KEY_HOME: if (inpl) sel_move(-pl_n); break;
 	case KEY_END: if (inpl) sel_move(pl_n); break;
-	case KEY_LEFT: case KEY_RIGHT:
-		if (play_state() != ST_STOP) { long t = play_pos() + (k == KEY_LEFT ? -5000 : 5000); if (t < play_len()) { play_seek(t < 0 ? 0 : t); draw_time(0); draw_pos(); } }
-		break;
+	case KEY_LEFT: skip_time(-5000); break;
+	case KEY_RIGHT: skip_time(5000); break;
 	case KEY_DEL: if (inpl) pl_act(102); break;
 	case KEY_ENTER: if (inpl) for (i = 0; i < pl_n; i++) if (pl[i].sel) { pl_play(i); break; } break;
+	case KEY_F1: ask(ASK_ABOUT, W_MAIN, 0, 0); break;
+	default: done = 0;
 	}
 	flush();
+	return done;
 }
 
 /* ------------------------------------------------------------------ the clock */
@@ -1041,6 +1138,12 @@ void ui_tick(void)
 	static int scan;
 	unsigned long t = plat_ms();
 	int st = play_state(), i;
+	if (fadet) {			/* three seconds, then stop */
+		long f = (long)(t - fadet);
+		if (st == ST_STOP) fade_end();
+		else if (f >= 3000) { play_stop(); fade_end(); draw_buttons(); draw_status(0); draw_time(1); draw_pos(); st = ST_STOP; }
+		else play_volume((int)(set.vol * (3000 - f) / 3000), set.bal);
+	}
 	if (msg[0] && press_ < P_POS && t - msgt > 1500) msg[0] = 0;
 	draw_status(0);
 	draw_time(0);

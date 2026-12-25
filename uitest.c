@@ -55,13 +55,17 @@ int main(int argc, char **argv)
 	for (i = 3; i < argc; i++) {
 		char e = argv[i][0];
 		if (e == 't') { int n = atoi(argv[++i]); while (n--) { ms += 50; if (st == ST_PLAY) pos += 50; ui_tick(); } }
-		else if (e == 'k' || e == 'c') { const char *k = argv[++i]; ui_key(k[1] ? atoi(k) : k[0], e == 'c' ? MOD_CTRL : 0); }
+		else if (e == 'k' || e == 'c' || e == 'a' || e == 'h') { const char *k = argv[++i]; ui_key(k[1] ? atoi(k) : k[0], e == 'c' ? MOD_CTRL : e == 'a' ? MOD_ALT : e == 'h' ? MOD_SHIFT : 0); }
 		else if (e == 's') ui_skin(argv[++i]);
+		else if (e == 'A') { int w = atoi(argv[++i]); for (x = 0; x < W_COUNT; x++) ui_active(x, x == w); }
+		else if (e == 'E') ui_track_ended();
 		else { int w = atoi(argv[i + 1]); x = atoi(argv[i + 2]); y = atoi(argv[i + 3]); i += 3;
 			ui_mouse(w, e == 'd' ? M_DOWN : e == 'u' ? M_UP : e == 'm' ? M_MOVE : e == 'D' ? M_DBL : M_RDOWN, x, y, win[w].x + x, win[w].y + y, 0); }
 	}
 	for (i = 0; i < W_COUNT; i++) printf("win %d open %d at %d,%d size %dx%d\n", i, win[i].open, win[i].x, win[i].y, win[i].w, win[i].h);
-	printf("state %d vol %d bal %d cur %d n %d dbl %d skin %s\n", st, set.vol, set.bal, pl_cur, pl_n, set.dbl, skin.name); (void)dbl_;
+	for (i = 0; i < 11; i++) printf("%d ", set.eq[i]); printf("eq on %d auto %d; order ", set.eq_on, set.eq_auto);
+	for (i = 0; i < pl_n; i++) printf("%s%s ", pl[i].title ? pl[i].title : pl[i].path, pl[i].sel ? "*" : "");
+	printf("\nstate %d vol %d bal %d cur %d n %d dbl %d skin %s\n", st, set.vol, set.bal, pl_cur, pl_n, set.dbl, skin.name); (void)dbl_;
 	{	Img o; img_new(&o, 700, 420); img_fill(&o, 0, 0, 700, 420, RGB_(0, 128, 128));
 		for (i = 0; i < W_COUNT; i++) if (win[i].open) img_blit(&o, win[i].x, win[i].y, &win[i].im, 0, 0, win[i].w, win[i].h);
 		if (!(f = fopen(argv[1], "wb"))) return 1;

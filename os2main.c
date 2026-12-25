@@ -15,6 +15,7 @@
 #include "ui.h"
 #include "input.h"
 #include "player.h"
+#include "owlamp.h"
 
 #define WM_ENDED (WM_USER + 1)
 #define TICK 1
@@ -232,7 +233,7 @@ static int file_dialog(int w, const char *title, const char *mask, int save, int
 static void fn_dir(const char *p) { char d[300]; char *s; strcpy(d, p); if ((s = strrchr(d, '\\')) != 0) s[s == d + 2] = 0; add_dir(d, 0); }
 static void fn_save(const char *p) { char b[300]; strcpy(b, p); if (!strchr(b + (strrchr(b, '\\') ? strrchr(b, '\\') - b : 0), '.')) strcat(b, ".m3u"); ui_message(pl_save(b) ? "Can't save the list" : "List saved"); }
 
-enum { ID_FILES = 100, ID_DIR, ID_LOAD, ID_SAVE, ID_EQ, ID_PL, ID_DBL, ID_REMAIN, ID_SHUF, ID_REP, ID_INFO, ID_ABOUT, ID_EXIT, ID_SKINSUB,
+enum { ID_FILES = 100, ID_DIR, ID_LOAD, ID_SAVE, ID_EQ, ID_PL, ID_DBL, ID_REMAIN, ID_SHUF, ID_REP, ID_INFO, ID_ABOUT, ID_EXIT, ID_SKINSUB, ID_JUMP, ID_TIME,
        ID_PRESET = 200, ID_SKIN0 = 300 };
 static char *skins[400];
 static int nskins;
@@ -271,6 +272,90 @@ static const struct { const char *n; signed char v[11]; } preset[] = {	/* dB: pr
 	{ "Classical", { 0,0,0,0,0,0,0,-4,-4,-4,-6 } }, { "Dance", { -4,6,5,2,0,0,-3,-4,-4,0,0 } }, { "Bass", { -5,7,7,6,3,1,-2,-4,-5,-6,-6 } },
 	{ "Treble", { -5,-6,-6,-5,-2,1,5,7,7,7,7 } }, { "Small speakers", { -4,4,6,4,1,0,2,3,4,4,3 } }, { "Vocal", { -3,-3,-2,0,3,5,5,3,1,0,-1 } } };
 
+/* does the song's title or file name hold these letters? */
+static int holds(int i, const char *want)
+{
+	const char *s[2];
+	int k, j, n = (int)strlen(want);
+	s[0] = pl[i].title; s[1] = pl[i].path;
+	for (k = 0; k < 2; k++) for (; s[k] && *s[k]; s[k]++) {
+		for (j = 0; j < n && s[k][j] && tolower((unsigned char)s[k][j]) == tolower((unsigned char)want[j]); j++) ;
+		if (j == n) return 1;
+	}
+	return n == 0;
+}
+
+static MRESULT EXPENTRY jumpproc(HWND h, ULONG m, MPARAM a, MPARAM b)
+{
+	HWND l = WinWindowFromID(h, DC_LIST);
+	char t[400];
+	int i, at;
+	switch (m) {
+	case WM_INITDLG:
+		WinSendDlgItemMsg(h, DC_TEXT, EM_SETTEXTLIMIT, MPFROMSHORT(100), 0);
+		WinPostMsg(h, WM_USER, 0, 0);
+		break;
+	case WM_USER: {		/* fill the list with the songs that match */
+		char w[104];
+		WinQueryDlgItemText(h, DC_TEXT, sizeof w, (PSZ)w);
+		WinEnableWindowUpdate(l, FALSE);
+		WinSendMsg(l, LM_DELETEALL, 0, 0);
+		for (i = 0; i < pl_n; i++) if (holds(i, w)) {
+			const char *s = pl[i].title && pl[i].title[0] ? pl[i].title : strrchr(pl[i].path, '\\') ? strrchr(pl[i].path, '\\') + 1 : pl[i].path;
+			sprintf(t, "%d. %.300s", i + 1, s);
+			at = (int)WinSendMsg(l, LM_INSERTITEM, MPFROMSHORT(LIT_END), MPFROMP(t));
+			WinSendMsg(l, LM_SETITEMHANDLE, MPFROMSHORT(at), MPFROMLONG(i));
+		}
+		WinSendMsg(l, LM_SELECTITEM, MPFROMSHORT(0), MPFROMSHORT(TRUE));
+		WinShowWindow(l, TRUE);
+		return 0; }
+	case WM_CONTROL:
+		if (SHORT1FROMMP(a) == DC_TEXT && SHORT2FROMMP(a) == EN_CHANGE) WinPostMsg(h, WM_USER, 0, 0);
+		if (SHORT1FROMMP(a) == DC_LIST && SHORT2FROMMP(a) == LN_ENTER) WinPostMsg(h, WM_COMMAND, MPFROMSHORT(DID_OK), 0);
+		return 0;
+	case WM_CHAR:		/* up and down move in the list while typing */
+		if (!(SHORT1FROMMP(a) & KC_KEYUP) && (SHORT1FROMMP(a) & KC_VIRTUALKEY) && (SHORT2FROMMP(b) == VK_UP || SHORT2FROMMP(b) == VK_DOWN)) {
+			at = SHORT1FROMMR(WinSendMsg(l, LM_QUERYSELECTION, MPFROMSHORT(LIT_FIRST), 0));
+			at = at == LIT_NONE ? 0 : at + (SHORT2FROMMP(b) == VK_UP ? -1 : 1);
+			if (at >= 0) WinSendMsg(l, LM_SELECTITEM, MPFROMSHORT(at), MPFROMSHORT(TRUE));
+			return MRFROMLONG(TRUE);
+		}
+		break;
+	case WM_COMMAND:
+		i = -1;
+		if (SHORT1FROMMP(a) == DID_OK) {
+			at = SHORT1FROMMR(WinSendMsg(l, LM_QUERYSELECTION, MPFROMSHORT(LIT_FIRST), 0));
+			if (at == LIT_NONE) return 0;
+			i = (int)WinSendMsg(l, LM_QUERYITEMHANDLE, MPFROMSHORT(at), 0);
+		}
+		WinDismissDlg(h, i + 1);
+		return 0;
+	}
+	return WinDefDlgProc(h, m, a, b);
+}
+
+static MRESULT EXPENTRY timeproc(HWND h, ULONG m, MPARAM a, MPARAM b)
+{
+	char t[40];
+	if (m == WM_INITDLG) {
+		long p = play_pos() / 1000;
+		sprintf(t, "%ld:%02ld", p / 60, p % 60);
+		WinSetDlgItemText(h, DC_TEXT, (PSZ)t);
+		WinSendDlgItemMsg(h, DC_TEXT, EM_SETSEL, MPFROM2SHORT(0, 40), 0);
+	} else if (m == WM_COMMAND) {
+		int mi = 0, s = 0, n = 0;
+		if (SHORT1FROMMP(a) == DID_OK) {
+			WinQueryDlgItemText(h, DC_TEXT, sizeof t, (PSZ)t);
+			n = sscanf(t, "%d:%d", &mi, &s);
+			if (n == 1) { s = mi; mi = 0; }		/* just seconds */
+			if (n < 1 || mi < 0 || s < 0 || mi > 5999 || s > 359999) { WinAlarm(HWND_DESKTOP, WA_WARNING); return 0; }
+		}
+		WinDismissDlg(h, n < 1 ? 0 : mi * 60 + s + 1);
+		return 0;
+	}
+	return WinDefDlgProc(h, m, a, b);
+}
+
 static HWND menu;
 static void popup(int w, int x, int y)
 {
@@ -278,6 +363,15 @@ static void popup(int w, int x, int y)
 	WinPopupMenu(client[w], client[w], menu, x * k, (win[w].h - y) * k, 0, PU_HCONSTRAIN | PU_VCONSTRAIN | PU_NONE | PU_KEYBOARD | PU_MOUSEBUTTON1 | PU_MOUSEBUTTON2);
 }
 static HWND newmenu(HWND own) { return WinCreateWindow(own, WC_MENU, "", 0, 0, 0, 0, 0, own, HWND_TOP, 1, 0, 0); }
+
+static void skin_items(HWND s)
+{
+	int i;
+	find_skins();
+	item(s, ID_SKIN0, "OwlAmp (built in)", !set.skin[0], 0);
+	for (i = 0; i < nskins; i++) { char *q = strrchr(skins[i], '\\'); item(s, ID_SKIN0 + 1 + i, q + 1, !stricmp(skins[i], set.skin), 0); }
+}
+static void menu_cmd(int w, int id);
 
 void plat_ask(int what, int w, int x, int y)
 {
@@ -304,23 +398,37 @@ void plat_ask(int what, int w, int x, int y)
 		for (i = 0; i < (int)(sizeof preset / sizeof preset[0]); i++) item(menu, ID_PRESET + i, preset[i].n, 0, 0);
 		popup(w, x, y);
 		break;
-	case ASK_MENU: case ASK_SKIN: {
+	case ASK_JUMP:
+		i = (int)WinDlgBox(HWND_DESKTOP, frame[w], jumpproc, NULLHANDLE, DLG_JUMP, 0);
+		if (i > 0 && i <= pl_n) pl_play(i - 1);
+		break;
+	case ASK_JUMPTIME:
+		i = (int)WinDlgBox(HWND_DESKTOP, frame[w], timeproc, NULLHANDLE, DLG_TIME, 0);
+		if (i > 0 && play_state() != ST_STOP && (play_len() <= 0 || (i - 1) * 1000L < play_len())) play_seek((i - 1) * 1000L);
+		break;
+	case ASK_ABOUT: menu_cmd(w, ID_ABOUT); break;
+	case ASK_SKIN:
+		if (menu) WinDestroyWindow(menu);
+		menu = newmenu(client[w]);
+		skin_items(menu);
+		popup(w, x, y);
+		break;
+	case ASK_MENU: {
 		HWND s;
 		if (menu) WinDestroyWindow(menu);
 		menu = newmenu(client[w]);
-		find_skins();
-		item(menu, ID_FILES, "~Open songs...\tL", 0, 0); item(menu, ID_DIR, "Add a ~folder...", 0, 0);
+		item(menu, ID_FILES, "~Open songs...\tL", 0, 0); item(menu, ID_DIR, "Add a ~folder...\tShift+L", 0, 0);
 		item(menu, ID_LOAD, "Open a l~ist...", 0, 0); item(menu, ID_SAVE, "Sa~ve the list...", 0, 0);
 		item(menu, 1, 0, 0, 0);
 		s = newmenu(menu);
-		item(s, ID_SKIN0, "OwlAmp (built in)", !set.skin[0], 0);
-		for (i = 0; i < nskins; i++) { char *q = strrchr(skins[i], '\\'); item(s, ID_SKIN0 + 1 + i, q + 1, !stricmp(skins[i], set.skin), 0); }
+		skin_items(s);
 		item(menu, ID_SKINSUB, "~Skins", 0, s);
-		item(menu, ID_EQ, "~Equalizer\tG", win[W_EQ].open, 0); item(menu, ID_PL, "~Playlist\tE", win[W_PL].open, 0);
+		item(menu, ID_EQ, "~Equalizer\tAlt+G", win[W_EQ].open, 0); item(menu, ID_PL, "~Playlist\tAlt+E", win[W_PL].open, 0);
 		item(menu, ID_DBL, "~Double size\tCtrl+D", set.dbl, 0); item(menu, ID_REMAIN, "Time ~left\tCtrl+T", set.remain, 0);
 		item(menu, ID_SHUF, "S~huffle\tS", set.shuffle, 0); item(menu, ID_REP, "~Repeat\tR", set.repeat, 0);
 		item(menu, 2, 0, 0, 0);
-		item(menu, ID_INFO, "File ~info...", 0, 0); item(menu, ID_ABOUT, "~About...", 0, 0); item(menu, ID_EXIT, "E~xit", 0, 0);
+		item(menu, ID_JUMP, "~Jump to a song...\tJ", 0, 0); item(menu, ID_TIME, "Jump to a ~time...\tCtrl+J", 0, 0);
+		item(menu, ID_INFO, "File ~info...\tAlt+3", 0, 0); item(menu, ID_ABOUT, "~About...\tF1", 0, 0); item(menu, ID_EXIT, "E~xit", 0, 0);
 		popup(w, x, y);
 		break; }
 	}
@@ -348,6 +456,8 @@ static void menu_cmd(int w, int id)
 	case ID_REMAIN: ui_key('t', MOD_CTRL); break;
 	case ID_SHUF: ui_key('s', 0); break;
 	case ID_REP: ui_key('r', 0); break;
+	case ID_JUMP: ui_key('j', 0); break;
+	case ID_TIME: ui_key('j', MOD_CTRL); break;
 	case ID_EXIT: plat_quit(); return;
 	case ID_ABOUT:
 		WinMessageBox(HWND_DESKTOP, frame[w], "OwlAmp 0.1 - a music player for OS/2\n\nPlays through the OwlWave driver.\nTakes classic skins: put them (folders or .wsz files)\nin the SKINS folder next to OWLAMP.EXE.",
@@ -450,15 +560,25 @@ static MRESULT EXPENTRY proc(HWND h, ULONG m, MPARAM a, MPARAM b)
 		return MRFROMLONG(TRUE); }
 	case WM_CHAR: {
 		USHORT f = SHORT1FROMMP(a), vk = SHORT2FROMMP(b), ch = SHORT1FROMMP(b);
-		int mods = (f & KC_SHIFT ? MOD_SHIFT : 0) | (f & KC_CTRL ? MOD_CTRL : 0), c = 0;
-		if ((f & KC_KEYUP) || (f & KC_ALT)) break;
-		if (f & KC_VIRTUALKEY) switch (vk) {
+		int mods = (f & KC_SHIFT ? MOD_SHIFT : 0) | (f & KC_CTRL ? MOD_CTRL : 0) | (f & KC_ALT ? MOD_ALT : 0), c = 0;
+		int sc = CHAR4FROMMP(a);
+		if (f & KC_KEYUP) break;
+		/* the number pad with Num Lock on comes as a digit and an arrow at once */
+		if ((ch & 255) >= '0' && (ch & 255) <= '9' && sc >= 0x47 && sc <= 0x52 && !mods) c = KEY_PAD0 + (ch & 255) - '0';
+		else if (f & KC_VIRTUALKEY) switch (vk) {
 			case VK_UP: c = KEY_UP; break; case VK_DOWN: c = KEY_DOWN; break; case VK_LEFT: c = KEY_LEFT; break; case VK_RIGHT: c = KEY_RIGHT; break;
 			case VK_PAGEUP: c = KEY_PGUP; break; case VK_PAGEDOWN: c = KEY_PGDN; break; case VK_HOME: c = KEY_HOME; break; case VK_END: c = KEY_END; break;
-			case VK_DELETE: c = KEY_DEL; break; case VK_ENTER: case VK_NEWLINE: c = KEY_ENTER; break; case VK_ESC: c = 27; break; case VK_SPACE: c = ' '; break;
+			case VK_DELETE: c = KEY_DEL; break; case VK_ENTER: case VK_NEWLINE: c = KEY_ENTER; break; case VK_ESC: c = 27; break; case VK_SPACE: c = ' '; break; case VK_F1: c = KEY_F1; break;
+			case VK_TAB: case VK_BACKTAB:
+				if (!(f & KC_CTRL)) { c = 9; break; }
+				for (sc = 1; sc < W_COUNT; sc++) if (win[(w + sc) % W_COUNT].open) break;
+				if (sc < W_COUNT) WinSetFocus(HWND_DESKTOP, client[(w + sc) % W_COUNT]);
+				return MRFROMLONG(TRUE);
 		}
 		if (!c && ch) c = ch & 255;
-		if (c) { ui_key(c, mods); return MRFROMLONG(TRUE); }
+		if (c && c < 27 && (f & KC_CTRL)) c += 'a' - 1;
+		if (!(ch & 255) && !c && (f & KC_ALT) && sc < 0x33) c = "\0\0001234567890\0\0\0\0qwertyuiop\0\0\0\0asdfghjkl\0\0\0\0\0zxcvbnm"[sc];
+		if (c && ui_key(c, mods)) return MRFROMLONG(TRUE);
 		break; }
 	case WM_COMMAND: menu_cmd(w, SHORT1FROMMP(a)); return 0;
 	case DM_DRAGOVER: {

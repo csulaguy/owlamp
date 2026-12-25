@@ -4,9 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef WAV_ONLY
-#include "libmad/mad.h"
-#endif
+#include "minimp3.h"
 #include "input.h"
 
 struct ininfo in_info;
@@ -103,9 +101,6 @@ static int find_layout(FILE *f, struct layout *l)
 	}
 	if (!memcmp(own, "ID3", 3)) off = 10 + ((long)own[6] << 21 | (long)own[7] << 14 | own[8] << 7 | own[9]);
 mpeg:
-#ifdef WAV_ONLY
-	return -1;
-#endif
 	if (!b && !(b = malloc(16384))) return -1;
 	fseek(f, off, SEEK_SET);
 	n = fread(b, 1, 16384, f);
@@ -210,22 +205,14 @@ int in_probe(const char *path, long *ms, char *title, int tlen)
 static FILE *in;
 static struct layout L;
 static long wleft;
-#ifndef WAV_ONLY
-static unsigned char ibuf[INBUF + MAD_BUFFER_GUARD];
-static struct mad_stream ms_;
-static struct mad_frame mf;
-static struct mad_synth sy;
-static int mad_up, eof, have, used, skip;
-
-static void mad_up_(void) { mad_stream_init(&ms_); mad_frame_init(&mf); mad_synth_init(&sy); mad_up = 1; }
-static void mad_down(void) { if (mad_up) { mad_synth_finish(&sy); mad_frame_finish(&mf); mad_stream_finish(&ms_); mad_up = 0; } }
-#else
-static void mad_down(void) { }
-#endif
+static unsigned char ibuf[INBUF];
+static mp3dec_t dec;
+static short fpcm[MINIMP3_MAX_SAMPLES_PER_FRAME];	/* the frame being handed out */
+static int ipos, iend;		/* what is left in ibuf */
+static int fch, have, used, skip;
 
 void in_close(void)
 {
-	mad_down();
 	if (in) fclose(in);
 	in = 0;
 }
@@ -254,7 +241,6 @@ void in_seek(long ms)
 		wleft = L.bytes - off;
 		return;
 	}
-#ifndef WAV_ONLY
 	if (ms > 0 && L.ms > 0) {
 		double p = (double)ms / L.ms;
 		if (L.toc_ok) {
@@ -268,49 +254,42 @@ void in_seek(long ms)
 	}
 	fseek(in, L.start + off, SEEK_SET);
 	wleft = L.bytes - off;
-	mad_down(); mad_up_();
-	eof = have = used = 0;
+	mp3dec_init(&dec);
+	ipos = iend = have = used = 0;
 	skip = off ? 2 : 0;		/* the first frames lack their bit reservoir */
-#endif
 }
 
-#ifndef WAV_ONLY
-/* one more decoded frame into sy.pcm; 0 at the end */
+/* one more decoded frame into fpcm; 0 at the end */
 static int next_frame(void)
 {
+	mp3dec_frame_info_t fi;
+	int n;
 	for (;;) {
-		if (!ms_.buffer || ms_.error == MAD_ERROR_BUFLEN) {
-			int rest = 0, n;
-			if (eof) return 0;
-			if (ms_.next_frame) { rest = ms_.bufend - ms_.next_frame; memmove(ibuf, ms_.next_frame, rest); }
-			n = INBUF - rest;
+		if (iend - ipos < INBUF / 2 && wleft > 0) {	/* the decoder wants to see a few frames ahead */
+			memmove(ibuf, ibuf + ipos, iend - ipos);
+			iend -= ipos; ipos = 0;
+			n = INBUF - iend;
 			if ((long)n > wleft) n = (int)wleft;
-			n = n > 0 ? (int)fread(ibuf + rest, 1, n, in) : 0;
-			wleft -= n;
-			if (n <= 0) { memset(ibuf + rest, 0, MAD_BUFFER_GUARD); n = MAD_BUFFER_GUARD; eof = 1; }
-			mad_stream_buffer(&ms_, ibuf, rest + n);
-			ms_.error = MAD_ERROR_NONE;
+			n = (int)fread(ibuf + iend, 1, n, in);
+			if (n <= 0) wleft = 0;
+			else { wleft -= n; iend += n; }
 		}
-		if (mad_frame_decode(&mf, &ms_)) {
-			if (ms_.error == MAD_ERROR_BUFLEN) continue;
-			if (MAD_RECOVERABLE(ms_.error)) continue;
-			return 0;
+		if (iend <= ipos) return 0;
+		n = mp3dec_decode_frame(&dec, ibuf + ipos, iend - ipos, fpcm, &fi);
+		if (fi.frame_bytes <= 0) {		/* nothing usable in the whole buffer */
+			if (wleft <= 0) return 0;
+			ipos = iend;
+			continue;
 		}
-		mad_synth_frame(&sy, &mf);
+		ipos += fi.frame_bytes;
+		if (n <= 0) continue;
 		if (skip) { skip--; continue; }
-		if (L.vbr) in_info.kbps = (int)(mf.header.bitrate / 1000);
-		used = 0; have = sy.pcm.length;
+		if (fi.hz != in_info.rate) continue;	/* a stray header: the output rate is fixed for a song */
+		if (L.vbr) in_info.kbps = fi.bitrate_kbps;
+		fch = fi.channels; used = 0; have = n;
 		return 1;
 	}
 }
-
-static short clip16(mad_fixed_t s)
-{
-	s = (s + (1L << (MAD_F_FRACBITS - 16))) >> (MAD_F_FRACBITS - 15);
-	return (short)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
-}
-
-#endif
 
 static int wav_read(short *pcm, int frames)
 {
@@ -341,16 +320,15 @@ int in_read(short *pcm, int frames)
 	int o = 0, n;
 	if (!in) return 0;
 	if (L.wav) return wav_read(pcm, frames);
-#ifndef WAV_ONLY
 	while (o < frames) {
-		const mad_fixed_t *l, *r;
+		const short *s;
 		if (used >= have && !next_frame()) break;
 		n = have - used;
 		if (n > frames - o) n = frames - o;
-		l = sy.pcm.samples[0] + used; r = sy.pcm.channels == 2 ? sy.pcm.samples[1] + used : l;
+		s = fpcm + used * fch;
 		used += n;
-		while (n--) { pcm[2 * o] = clip16(*l++); pcm[2 * o + 1] = clip16(*r++); o++; }
+		if (fch == 2) { memcpy(pcm + 2 * o, s, n * 4); o += n; }
+		else while (n--) { pcm[2 * o] = pcm[2 * o + 1] = *s++; o++; }
 	}
-#endif
 	return o;
 }
