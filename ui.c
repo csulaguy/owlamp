@@ -223,7 +223,7 @@ static void title_string(char *b)
 {
 	char t[16];
 	if (msg[0]) { strcpy(b, msg); return; }
-	if (pl_cur < 0 || pl_cur >= pl_n) { strcpy(b, "OwlAmp 0.1"); return; }
+	if (pl_cur < 0 || pl_cur >= pl_n) { strcpy(b, "OwlAmp " VERSION); return; }
 	mmss(t, pl[pl_cur].ms);
 	sprintf(b, "%d. %.220s%s%s%s", pl_cur + 1, track_name(pl_cur), t[0] ? " (" : "", t, t[0] ? ")" : "");
 }

@@ -4,6 +4,7 @@
    events, and calls the plat_ functions, which os2main.c (or the Linux test, uitest.c) provides. */
 #ifndef UI_H
 #define UI_H
+#define VERSION "0.2"
 #include "skin.h"
 
 enum { W_MAIN, W_EQ, W_PL, W_COUNT };

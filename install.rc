@@ -1,0 +1,17 @@
+#include <os2.h>
+#include "install.h"
+ICON 1 "art/owlamp.ico"
+DLGTEMPLATE DLG LOADONCALL MOVEABLE DISCARDABLE
+BEGIN
+  DIALOG "Install OwlAmp", DLG, 40, 40, 250, 116, FS_NOBYTEALIGN | FS_DLGBORDER | WS_CLIPSIBLINGS | WS_SAVEBITS, FCF_TITLEBAR | FCF_SYSMENU
+  BEGIN
+    LTEXT "OwlAmp, a music player for OS/2", -1, 8, 96, 234, 8
+    LTEXT "Install into (any drive, any folder):", -1, 8, 80, 234, 8
+    AUTOCHECKBOX "Put it on the ~desktop", ID_DESK, 8, 50, 200, 10
+    AUTOCHECKBOX "~Open MP3 files and song lists with it", ID_ASSOC, 8, 38, 200, 10
+    LTEXT "", ID_STATUS, 8, 24, 234, 8
+    DEFPUSHBUTTON "~Install", DID_OK, 8, 5, 50, 14
+    PUSHBUTTON "~Remove", ID_REMOVE, 64, 5, 50, 14
+    PUSHBUTTON "Close", DID_CANCEL, 120, 5, 50, 14
+  END
+END

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Copyright (C) 2026 Paul Khoury */
-/* player.c - decode thread -> ring -> output thread -> sound device (OWLMW$, always 44.1 kHz stereo).
-   Without the device the song plays silently in real time, so the program still works.
+/* player.c - decode thread -> ring -> output thread -> sound, always 44.1 kHz stereo.
+   The sound goes to MMPM/2 (mmpm.c). If that can't be opened it goes to the OwlWave driver (OWLMW$),
+   and without that the song plays silently in real time, so the program still works.
    Lock order: dec_, then out_. Everything called from ui.c runs on the PM thread. */
 #define INCL_DOS
 #define INCL_DOSERRORS
@@ -11,12 +12,14 @@
 #include <string.h>
 #include <math.h>
 #include "input.h"
+#include "mmpm.h"
 #include "ui.h"
 #include "player.h"
 
 #define OUTRATE 44100L
 #define RING 65536		/* frames, about 1.5 s; a power of two */
 #define CHUNK 1024
+#define KEEP (NBUF * BUFFRAMES)	/* played frames that stay in the ring, so that a pause can go back to them */
 
 static short *ring;
 static volatile unsigned long rd, wr;		/* frames, never wrapped; wr - rd are waiting */
@@ -32,6 +35,16 @@ static short *obuf;				/* tiled memory, for the 16-bit driver */
 static short wave[2048];
 static volatile unsigned wavep;
 void (*player_ended)(void);
+void (*player_nosound)(void);
+int player_direct;			/* 1 = leave MMPM/2 alone, straight to OWLMW$ */
+
+/* MMPM/2 reads ahead, so what is heard is a few buffers behind what is filled. What each one holds: */
+static struct { unsigned long seq; unsigned gen; long ms; unsigned long rd, played; short wave[BUFFRAMES / 2]; } about[NBUF];
+static unsigned long seq, lastreal;		/* buffers filled so far; the last one with music in it */
+static volatile unsigned gen;			/* goes up when the song or the place in it changes */
+static volatile long heard_ms;
+static int hungry;				/* silence until the ring has a little in it */
+static volatile int have_mm, trymm, trydev, outdone;
 
 /* ------------------------------------------------------------------ equalizer */
 struct biq { float b0, b1, b2, a1, a2, x1[2], x2[2], y1[2], y2[2]; };
@@ -89,7 +102,7 @@ static void dev_open(void)
 	have_dev = DosOpen("OWLMW$", &dev, &act, 0, 0, OPEN_ACTION_OPEN_IF_EXISTS, OPEN_SHARE_DENYNONE | OPEN_ACCESS_READWRITE, 0) == 0;
 }
 static void dev_close(void) { if (have_dev) DosClose(dev); have_dev = 0; }
-int player_has_device(void) { return have_dev; }
+const char *player_output(void) { return mm_isopen() ? "MMPM/2" : have_dev ? "the OwlWave driver" : 0; }
 
 static void output(int n)	/* n frames of obuf; returns when the device has taken them */
 {
@@ -110,6 +123,8 @@ static void output(int n)	/* n frames of obuf; returns when the device has taken
 	if ((long)(due - t) > 0) DosSleep(due - t);
 }
 
+static long play_pos_fed(void) { return base_ms + (long)((double)played * 1000 / OUTRATE); }
+
 /* ------------------------------------------------------------------ threads */
 static int fill(void)	/* decode some; 1 = did something. dec_ is held */
 {
@@ -117,7 +132,7 @@ static int fill(void)	/* decode some; 1 = did something. dec_ is held */
 	static short last[2];
 	static double frac;
 	int n, i;
-	if (state == ST_STOP || eof || RING - (wr - rd) < 1152 * 8) return 0;
+	if (state == ST_STOP || eof || RING - (wr - rd) < KEEP) return 0;
 	n = in_read(in, 1152);
 	if (n <= 0) { eof = 1; return 1; }
 	if (played == 0 && wr == rd) { frac = 0; last[0] = in[0]; last[1] = in[1]; }
@@ -157,55 +172,127 @@ static void dec_thread(void *x)
 	}
 }
 
+static int take(short *o, int max, short *w)	/* music out of the ring, ready to be heard. out_ is held */
+{
+	unsigned long have = wr - rd;
+	int i, n = have < (unsigned long)max ? (int)have : max;
+	for (i = 0; i < n; i++) { const short *s = ring + 2 * ((rd + i) & (RING - 1)); o[2 * i] = s[0]; o[2 * i + 1] = s[1]; }
+	rd += n; played += n;
+	if (eqon) equalize(o, n);
+	for (i = 0; i < n; i += 2) {
+		short v = (short)((o[2 * i] + o[2 * i + 1]) >> 1);
+		if (w) w[i / 2] = v; else { wave[wavep & 2047] = v; wavep++; }
+	}
+	if (gl != 256 || gr != 256) for (i = 0; i < n; i++) { o[2 * i] = (short)(o[2 * i] * gl >> 8); o[2 * i + 1] = (short)(o[2 * i + 1] * gr >> 8); }
+	return n;
+}
+
+/* MMPM/2 wants buffer b filled. While paused, or when the decoder is late, it gets silence. */
+static void mmfill(short *buf, int b)
+{
+	int n = 0;
+	DosRequestMutexSem(out_, SEM_INDEFINITE_WAIT);
+	about[b].seq = ++seq; about[b].gen = gen; about[b].rd = rd; about[b].played = played;
+	memset(about[b].wave, 0, sizeof about[b].wave);
+	if (state == ST_PLAY) {
+		unsigned long have = wr - rd;
+		about[b].ms = play_pos_fed();
+		if (hungry && (have >= 6 * CHUNK || eof)) hungry = 0;
+		if (!hungry) {
+			if (have) { n = take(buf, BUFFRAMES, about[b].wave); lastreal = seq; }
+			else if (!eof) hungry = 1;
+		}
+	} else about[b].ms = play_pos_fed();
+	if (n < BUFFRAMES) memset(buf + 2 * n, 0, (BUFFRAMES - n) * 4);
+	DosReleaseMutexSem(out_);
+	DosPostEventSem(room);
+}
+
+static void mmheard(int h)
+{
+	int i, over = 0;
+	DosRequestMutexSem(out_, SEM_INDEFINITE_WAIT);
+	if (about[h].gen == gen) {
+		heard_ms = about[h].ms; 
+		if (state == ST_PLAY && eof && wr == rd && !ended && about[h].seq > lastreal) over = ended = 1;
+	}
+	for (i = 0; i < BUFFRAMES / 2; i++) wave[(wavep + i) & 2047] = about[h].wave[i];
+	wavep += BUFFRAMES / 2;
+	DosReleaseMutexSem(out_);
+	if (over && player_ended) player_ended();
+}
+
 static void out_thread(void *x)
 {
 	ULONG c;
-	int i, n;
+	int n;
 	(void)x;
 	DosSetPriority(PRTYS_THREAD, PRTYC_TIMECRITICAL, 0, 0);
+	have_mm = !player_direct && mm_init(mmfill, mmheard) == 0;
 	while (!quitting) {
+		if (mm_isopen()) {
+			if (state != ST_STOP) goto idle;
+			mm_close(); continue;
+		}
+		if (have_mm && trymm && state == ST_PLAY) {
+			if (!eof && wr - rd < STARTBUFS * CHUNK) goto idle;
+			trymm = hungry = 0;
+			if (mm_open() == 0) continue;
+		}
 		n = 0;
 		DosRequestMutexSem(out_, SEM_INDEFINITE_WAIT);
 		if (state == ST_PLAY) {
 			unsigned long have = wr - rd;
+			if (trydev) { trydev = 0; dev_open(); if (!have_dev && player_nosound) player_nosound(); }
 			if (!have && eof && !ended) { ended = 1; DosReleaseMutexSem(out_); if (player_ended) player_ended(); continue; }
 			/* after a start or a gap wait for a little to build up */
-			if (have >= CHUNK || (have && eof)) {
-				n = have < CHUNK ? (int)have : CHUNK;
-				for (i = 0; i < n; i++) { const short *s = ring + 2 * ((rd + i) & (RING - 1)); obuf[2 * i] = s[0]; obuf[2 * i + 1] = s[1]; }
-				rd += n; played += n;
-				if (eqon) equalize(obuf, n);
-				for (i = 0; i < n; i += 2) { wave[wavep & 2047] = (short)((obuf[2 * i] + obuf[2 * i + 1]) >> 1); wavep++; }
-				if (gl != 256 || gr != 256) for (i = 0; i < n; i++) { obuf[2 * i] = (short)(obuf[2 * i] * gl >> 8); obuf[2 * i + 1] = (short)(obuf[2 * i + 1] * gr >> 8); }
-			}
+			if (have >= CHUNK || (have && eof)) n = take(obuf, CHUNK, 0);
 		}
 		DosReleaseMutexSem(out_);
 		if (n) { DosPostEventSem(room); output(n); continue; }
+idle:
 		DosWaitEventSem(work, 100);
 		DosResetEventSem(work, &c);
 	}
+	if (!player_direct) mm_exit();
+	outdone = 1;
 }
 
 /* ------------------------------------------------------------------ what ui.c calls */
 static void both(void) { DosRequestMutexSem(dec_, SEM_INDEFINITE_WAIT); DosRequestMutexSem(out_, SEM_INDEFINITE_WAIT); }
+static void restart(long ms) { rd = wr = 0; played = 0; base_ms = heard_ms = ms; eof = ended = 0; hungry = 1; gen++; mm_hush(); }
 static void unboth(void) { DosReleaseMutexSem(out_); DosReleaseMutexSem(dec_); DosPostEventSem(room); DosPostEventSem(work); }
 
 int play_open(const char *path)
 {
 	int rc;
-	dev_open();
 	both();
 	rc = in_open(path);
-	rd = wr = 0; played = 0; base_ms = 0; eof = ended = 0;
+	restart(0);
+	trymm = 1; trydev = !have_dev;
 	state = rc ? ST_STOP : ST_PLAY;
 	unboth();
 	return rc;
 }
-void play_pause(int on) { if (state != ST_STOP) { state = on ? ST_PAUSE : ST_PLAY; DosPostEventSem(work); } }
+void play_pause(int on)
+{
+	int b;
+	both();
+	if (state == ST_PLAY && on && (b = mm_hush()) >= 0) {	/* take back what MMPM/2 has not taken yet */
+		int i;
+		rd = about[b].rd; played = about[b].played;
+		for (i = 0; i < MARGIN; i++) {
+			int k = (b + i) % NBUF;
+			about[k].ms = play_pos_fed(); memset(about[k].wave, 0, sizeof about[k].wave);
+		}
+	}
+	if (state != ST_STOP) state = on ? ST_PAUSE : ST_PLAY;
+	unboth();
+}
 void play_stop(void)
 {
 	both();
-	state = ST_STOP; in_close(); rd = wr = 0; played = 0; base_ms = 0;
+	state = ST_STOP; in_close(); restart(0);
 	unboth();
 	DosSleep(35);			/* the output thread may be inside a write */
 	both(); dev_close(); unboth();
@@ -213,7 +300,7 @@ void play_stop(void)
 void play_seek(long ms)
 {
 	both();
-	if (state != ST_STOP) { in_seek(ms); rd = wr = 0; played = 0; base_ms = ms; eof = ended = 0; }
+	if (state != ST_STOP) { in_seek(ms); restart(ms); }
 	unboth();
 }
 void play_volume(int vol, int bal)
@@ -223,7 +310,7 @@ void play_volume(int vol, int bal)
 	gr = bal < 0 ? v * (100 + bal) / 100 : v;
 }
 int  play_state(void) { return state; }
-long play_pos(void) { return state == ST_STOP ? 0 : base_ms + (long)((double)played * 1000 / OUTRATE); }
+long play_pos(void) { return state == ST_STOP ? 0 : mm_isopen() ? heard_ms : play_pos_fed(); }
 long play_len(void) { return state == ST_STOP ? 0 : in_info.ms; }
 void play_format(int *kbps, int *khz, int *ch) { *kbps = in_info.kbps; *khz = (int)(in_info.rate / 1000); *ch = in_info.ch; }
 int  play_wave(short *m, int n)
@@ -242,4 +329,4 @@ int player_init(void)
 	if (_beginthread(dec_thread, 0, 131072, 0) == -1 || _beginthread(out_thread, 0, 32768, 0) == -1) return -1;
 	return 0;
 }
-void player_exit(void) { play_stop(); quitting = 1; DosPostEventSem(work); DosPostEventSem(room); DosSleep(60); }
+void player_exit(void) { int i; play_stop(); quitting = 1; DosPostEventSem(work); DosPostEventSem(room); for (i = 0; i < 100 && !outdone; i++) DosSleep(30); }

@@ -1,0 +1,17 @@
+# When a version tag such as 0.2 is pushed: zip deploy/ and make a GitHub release with notes/<tag>.md
+name: release
+on:
+  push:
+    tags: ['[0-9]*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cd deploy && zip -9 "../owlamp-$GITHUB_REF_NAME.zip" OWLAMP.EXE INSTALL.EXE README.TXT LICENSE.TXT
+      - run: gh release create "$GITHUB_REF_NAME" "owlamp-$GITHUB_REF_NAME.zip" --title "OwlAmp $GITHUB_REF_NAME" --notes-file "notes/$GITHUB_REF_NAME.md" --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

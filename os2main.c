@@ -18,6 +18,7 @@
 #include "owlamp.h"
 
 #define WM_ENDED (WM_USER + 1)
+#define WM_NOSOUND (WM_USER + 2)
 #define TICK 1
 static HAB hab;
 static HWND frame[W_COUNT], client[W_COUNT];
@@ -436,6 +437,7 @@ void plat_ask(int what, int w, int x, int y)
 
 static void menu_cmd(int w, int id)
 {
+	char about[400];
 	int i;
 	if (id >= ID_SKIN0 && id <= ID_SKIN0 + nskins) { char p[600]; strcpy(p, id == ID_SKIN0 ? "" : skins[id - ID_SKIN0 - 1]); ui_skin(p); return; }
 	if (id >= ID_PRESET && id < ID_PRESET + (int)(sizeof preset / sizeof preset[0])) {
@@ -460,7 +462,9 @@ static void menu_cmd(int w, int id)
 	case ID_TIME: ui_key('j', MOD_CTRL); break;
 	case ID_EXIT: plat_quit(); return;
 	case ID_ABOUT:
-		WinMessageBox(HWND_DESKTOP, frame[w], "OwlAmp 0.1 - a music player for OS/2\n\nPlays through the OwlWave driver.\nTakes classic skins: put them (folders or .wsz files)\nin the SKINS folder next to OWLAMP.EXE.",
+		sprintf(about, "OwlAmp " VERSION " - a music player for OS/2\n\nPlays through MMPM/2, on any sound card it knows.\nRight now: %s%s.\n\nTakes classic skins: put them (folders or .wsz files)\nin the SKINS folder next to OWLAMP.EXE.",
+			player_output() ? "through " : "", player_output() ? player_output() : play_state() == ST_STOP ? "not playing" : "no sound device");
+		WinMessageBox(HWND_DESKTOP, frame[w], about,
 			"About OwlAmp", 0, MB_OK | MB_INFORMATION | MB_MOVEABLE);
 		break;
 	}
@@ -480,8 +484,8 @@ static void save(void)
 	ini_name(p, "OWLAMP.M3U"); pl_save(p);
 	ini_name(p, "OWLAMP.INI");
 	if (!(f = fopen(p, "w"))) return;
-	fprintf(f, "skin=%s\ndir=%s\nvol=%d\nbal=%d\nshuffle=%d\nrepeat=%d\nremain=%d\ndouble=%d\nvis=%d\neqon=%d\neqauto=%d\ncur=%d\n",
-		set.skin, lastdir, set.vol, set.bal, set.shuffle, set.repeat, set.remain, set.dbl, set.vismode, set.eq_on, set.eq_auto, pl_cur);
+	fprintf(f, "skin=%s\ndir=%s\nvol=%d\nbal=%d\nshuffle=%d\nrepeat=%d\nremain=%d\ndouble=%d\nowlwave=%d\nvis=%d\neqon=%d\neqauto=%d\ncur=%d\n",
+		set.skin, lastdir, set.vol, set.bal, set.shuffle, set.repeat, set.remain, set.dbl, player_direct, set.vismode, set.eq_on, set.eq_auto, pl_cur);
 	for (i = 0; i < 11; i++) fprintf(f, "eq%d=%d\n", i, set.eq[i]);
 	for (i = 0; i < W_COUNT; i++) fprintf(f, "win%d=%d %d %d\n", i, win[i].x, win[i].y, win[i].open);
 	fclose(f);
@@ -511,6 +515,7 @@ static void load(void)
 		else if (!strcmp(p, "repeat")) set.repeat = n != 0;
 		else if (!strcmp(p, "remain")) set.remain = n != 0;
 		else if (!strcmp(p, "double")) set.dbl = n != 0;
+		else if (!strcmp(p, "owlwave")) player_direct = n != 0;	/* 1 = past MMPM/2, straight to the OwlWave driver */
 		else if (!strcmp(p, "vis")) set.vismode = limit(n, 0, 2);
 		else if (!strcmp(p, "eqon")) set.eq_on = n != 0;
 		else if (!strcmp(p, "eqauto")) set.eq_auto = n != 0;
@@ -542,6 +547,7 @@ static MRESULT EXPENTRY proc(HWND h, ULONG m, MPARAM a, MPARAM b)
 		return 0; }
 	case WM_TIMER: ui_tick(); return 0;
 	case WM_ENDED: ui_track_ended(); return 0;
+	case WM_NOSOUND: ui_message("No sound device found"); return 0;
 	case WM_ACTIVATE: ui_active(w, SHORT1FROMMP(a) != 0); break;
 	case WM_BUTTON1DOWN: case WM_BUTTON1UP: case WM_BUTTON1DBLCLK: case WM_BUTTON2DOWN: case WM_MOUSEMOVE: {
 		static POINTL last;
@@ -580,6 +586,7 @@ static MRESULT EXPENTRY proc(HWND h, ULONG m, MPARAM a, MPARAM b)
 		if (!(ch & 255) && !c && (f & KC_ALT) && sc < 0x33) c = "\0\0001234567890\0\0\0\0qwertyuiop\0\0\0\0asdfghjkl\0\0\0\0\0zxcvbnm"[sc];
 		if (c && ui_key(c, mods)) return MRFROMLONG(TRUE);
 		break; }
+	case WM_HELP: ui_key(KEY_F1, 0); return 0;	/* F1 comes as this, not as a key */
 	case WM_COMMAND: menu_cmd(w, SHORT1FROMMP(a)); return 0;
 	case DM_DRAGOVER: {
 		PDRAGINFO di = (PDRAGINFO)PVOIDFROMMP(a);
@@ -612,6 +619,7 @@ static MRESULT EXPENTRY proc(HWND h, ULONG m, MPARAM a, MPARAM b)
 }
 
 static void song_ended(void) { WinPostMsg(client[W_MAIN], WM_ENDED, 0, 0); }
+static void no_sound(void) { WinPostMsg(client[W_MAIN], WM_NOSOUND, 0, 0); }
 
 int main(int argc, char **argv)
 {
@@ -630,9 +638,9 @@ int main(int argc, char **argv)
 	hab = WinInitialize(0); hmq = WinCreateMsgQueue(hab, 60);
 	if (!hmq) return 1;
 	scrw = (int)WinQuerySysValue(HWND_DESKTOP, SV_CXSCREEN); scrh = (int)WinQuerySysValue(HWND_DESKTOP, SV_CYSCREEN);
-	if (player_init()) { WinMessageBox(HWND_DESKTOP, HWND_DESKTOP, "Not enough memory.", "OwlAmp", 0, MB_OK | MB_ERROR); return 1; }
-	player_ended = song_ended;
 	load();
+	player_ended = song_ended; player_nosound = no_sound;
+	if (player_init()) { WinMessageBox(HWND_DESKTOP, HWND_DESKTOP, "Not enough memory.", "OwlAmp", 0, MB_OK | MB_ERROR); return 1; }
 	skin_init();
 	WinRegisterClass(hab, "OwlAmp", proc, 0, 4);
 	for (i = 0; i < W_COUNT; i++) {
@@ -655,7 +663,12 @@ int main(int argc, char **argv)
 	ui_redraw();
 	for (i = 0, n = pl_n; i < argc - 1 && n; i++) if (!ext_is(argv[i + 1], ".wsz")) { pl_play(0); break; }
 	WinStartTimer(hab, client[W_MAIN], TICK, 50);
-	while (WinGetMsg(hab, &q, 0, 0, 0)) WinDispatchMsg(hab, &q);
+	while (WinGetMsg(hab, &q, 0, 0, 0)) {
+		/* Alt+F4 goes to the frame, which ignores it because it has no system menu */
+		if (q.msg == WM_SYSCOMMAND && SHORT1FROMMP(q.mp1) == SC_CLOSE)
+			for (i = 0; i < W_COUNT; i++) if (q.hwnd == frame[i]) q.hwnd = client[i], q.msg = WM_CLOSE;
+		WinDispatchMsg(hab, &q);
+	}
 	WinStopTimer(hab, client[W_MAIN], TICK);
 	save();
 	player_exit();

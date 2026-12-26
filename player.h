@@ -4,6 +4,8 @@
 #define PLAYER_H
 int  player_init(void);
 void player_exit(void);
-int  player_has_device(void);		/* valid once something has been played */
+const char *player_output(void);		/* where the sound goes right now, 0 = nowhere */
+extern int player_direct;		/* set before player_init: skip MMPM/2, use the OwlWave driver */
+extern void (*player_nosound)(void);	/* called on the output thread when there is nothing to play on */
 extern void (*player_ended)(void);	/* called on the output thread when a song has been heard */
 #endif
